@@ -1,0 +1,64 @@
+🤖 SEU BOT WHATSAPP ESTÁ PRONTO!
+
+========================================
+PRÓXIMOS PASSOS:
+========================================
+
+1️⃣ CRIAR REPOSITÓRIO NO GITHUB
+   - Vá para: https://github.com/new
+   - Nome: whatsapp-bot-service
+   - Descrição: WhatsApp Bot Service
+   - Clique em "Create repository"
+
+2️⃣ ENVIAR CÓDIGO PARA O GITHUB
+   Copie e cole estes comandos no terminal:
+
+   cd /home/ubuntu/whatsapp-bot-service
+   git remote add origin https://github.com/gulamo123/whatsapp-bot-service.git
+   git branch -M main
+   git push -u origin main
+
+3️⃣ CONFIGURAR NO RAILWAY
+   - Abra: https://railway.app
+   - Clique em "Start Free"
+   - Clique em "Continue with GitHub"
+   - Autorize o Railway
+   - Clique em "New Project"
+   - Clique em "Deploy from GitHub repo"
+   - Procure por "whatsapp-bot-service"
+   - Clique em "Deploy"
+
+4️⃣ ADICIONAR VARIÁVEIS DE AMBIENTE
+   No Railway:
+   - Vá para "Variables"
+   - Adicione:
+     MANUS_PANEL_URL=https://whatsappbot-ekasbq8d.manus.space
+     SESSIONS_DIR=/tmp/sessions
+     LOG_LEVEL=info
+
+5️⃣ AGUARDAR DEPLOY
+   - Espere 2-3 minutos
+   - Quando terminar, você verá um link público
+
+6️⃣ CONECTAR SEU WHATSAPP
+   - Abra o painel: https://whatsappbot-ekasbq8d.manus.space
+   - Vá para "Gerenciar Números"
+   - Clique em "Novo Número"
+   - Digite seu número do WhatsApp
+   - Clique em "Conectar"
+   - Escaneie o QR Code com seu WhatsApp
+
+7️⃣ TESTAR
+   - Envie uma mensagem para o número do bot
+   - Ele vai responder automaticamente com IA!
+
+========================================
+DÚVIDAS?
+========================================
+
+Leia o arquivo: RAILWAY_SETUP.md
+Leia o arquivo: README.md
+
+========================================
+TUDO PRONTO! 🚀
+========================================
