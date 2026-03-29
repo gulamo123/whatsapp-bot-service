@@ -1,0 +1,24 @@
+{
+  "name": "whatsapp-bot-service",
+  "version": "1.0.0",
+  "description": "Serviço externo para gerenciar sessões WhatsApp e enviar respostas via API",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "keywords": [
+    "whatsapp",
+    "bot",
+    "automation"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "whatsapp-web.js": "^1.34.6",
+    "qrcode-terminal": "^0.12.0",
+    "axios": "^1.6.0",
+    "dotenv": "^16.0.3"
+  }
+}
