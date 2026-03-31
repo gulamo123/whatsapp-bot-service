@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import http from 'http';
 
 dotenv.config();
 
@@ -12,6 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MANUS_PANEL_URL = process.env.MANUS_PANEL_URL || 'http://localhost:3000';
 const SESSIONS_DIR = process.env.SESSIONS_DIR || './sessions';
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info';
+const PORT = process.env.PORT || 3001;
 
 // Criar diretório de sessões se não existir
 if (!fs.existsSync(SESSIONS_DIR)) {
@@ -19,6 +21,7 @@ if (!fs.existsSync(SESSIONS_DIR)) {
 }
 
 const activeSessions = new Map();
+const qrCodes = new Map(); // Armazenar QR codes gerados
 
 /**
  * Logger simples
@@ -37,6 +40,12 @@ async function initializeSession(botId, numberId, phoneNumber) {
   try {
     logger.info(`Inicializando sessão para bot ${botId}, número ${numberId}`);
 
+    // Verificar se já existe uma sessão
+    if (activeSessions.has(numberId)) {
+      logger.warn(`Sessão ${numberId} já existe`);
+      return { success: false, error: 'Sessão já existe' };
+    }
+
     const sessionPath = path.join(SESSIONS_DIR, `bot-${numberId}`);
 
     const client = new Client({
@@ -46,22 +55,33 @@ async function initializeSession(botId, numberId, phoneNumber) {
       }),
       puppeteer: {
         headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu'],
       },
     });
 
     // QR Code
     client.on('qr', (qr) => {
-      logger.info(`QR Code gerado para ${phoneNumber}`);
+      logger.info(`QR Code gerado para ${phoneNumber} (${numberId})`);
+      
+      // Armazenar QR code
+      qrCodes.set(numberId, qr);
+      
+      // Exibir no terminal
       qrcode.generate(qr, { small: true });
       
       // Notificar painel
-      notifyPanel('qr_generated', botId, numberId, { qr });
+      notifyPanel('qr_generated', botId, numberId, { 
+        qr,
+        timestamp: new Date().toISOString(),
+      }).catch(err => logger.error(`Erro ao notificar QR: ${err.message}`));
     });
 
     // Pronto
     client.on('ready', async () => {
       logger.info(`✓ Cliente pronto para ${phoneNumber}`);
+      
+      // Limpar QR code
+      qrCodes.delete(numberId);
       
       // Notificar painel
       await notifyPanel('connected', botId, numberId, { 
@@ -92,6 +112,13 @@ async function initializeSession(botId, numberId, phoneNumber) {
       });
 
       activeSessions.delete(numberId);
+      qrCodes.delete(numberId);
+    });
+
+    // Erro
+    client.on('error', (error) => {
+      logger.error(`Erro no cliente: ${error.message}`);
+      notifyPanel('error', botId, numberId, { error: error.message }).catch(() => {});
     });
 
     // Inicializar
@@ -110,7 +137,7 @@ async function initializeSession(botId, numberId, phoneNumber) {
     return { success: true };
   } catch (error) {
     logger.error(`Erro ao inicializar sessão: ${error.message}`);
-    await notifyPanel('error', botId, numberId, { error: error.message });
+    await notifyPanel('error', botId, numberId, { error: error.message }).catch(() => {});
     throw error;
   }
 }
@@ -142,6 +169,7 @@ async function handleMessage(botId, numberId, msg) {
         headers: {
           'Content-Type': 'application/json',
         },
+        timeout: 10000,
       }
     );
 
@@ -179,7 +207,8 @@ async function notifyPanel(eventType, botId, numberId, data) {
           contactName: 'System',
           message: `[${eventType}] ${JSON.stringify(data)}`,
         },
-      }
+      },
+      { timeout: 5000 }
     );
   } catch (error) {
     logger.error(`Erro ao notificar painel: ${error.message}`);
@@ -195,6 +224,7 @@ async function disconnectSession(numberId) {
     try {
       await session.client.destroy();
       activeSessions.delete(numberId);
+      qrCodes.delete(numberId);
       logger.info(`Sessão ${numberId} destruída`);
       return { success: true };
     } catch (error) {
@@ -225,45 +255,103 @@ function getStatus() {
 }
 
 /**
- * API HTTP simples para gerenciar sessões
+ * Obtém QR Code de uma sessão
  */
-async function startAPI() {
-  logger.info(`Serviço WhatsApp iniciado`);
-  logger.info(`Painel: ${MANUS_PANEL_URL}`);
-  logger.info(`Sessões: ${SESSIONS_DIR}`);
-  logger.info(`\nComandos disponíveis:`);
-  logger.info(`  - Envie um POST para /connect com { botId, numberId, phoneNumber }`);
-  logger.info(`  - Envie um POST para /disconnect com { numberId }`);
-  logger.info(`  - Envie um GET para /status`);
-  logger.info(`\nAguardando conexões...`);
+function getQRCode(numberId) {
+  const qr = qrCodes.get(numberId);
+  if (qr) {
+    return { success: true, qr };
+  }
+  return { success: false, error: 'QR Code não encontrado' };
 }
 
-// Iniciar
-startAPI();
+/**
+ * API HTTP para gerenciar sessões
+ */
+function startHTTPServer() {
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-// Exemplo: conectar ao receber input
-process.stdin.on('data', async (data) => {
-  const input = data.toString().trim();
-  
-  if (input.startsWith('connect:')) {
-    const [, botId, numberId, phoneNumber] = input.split(':');
-    if (botId && numberId && phoneNumber) {
-      await initializeSession(parseInt(botId), parseInt(numberId), phoneNumber);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(200);
+      res.end();
+      return;
     }
-  } else if (input.startsWith('disconnect:')) {
-    const [, numberId] = input.split(':');
-    if (numberId) {
-      await disconnectSession(parseInt(numberId));
+
+    const url = new URL(req.url, `http://${req.headers.host}`);
+
+    // GET /status
+    if (req.method === 'GET' && url.pathname === '/status') {
+      res.writeHead(200);
+      res.end(JSON.stringify(getStatus()));
+      return;
     }
-  } else if (input === 'status') {
-    console.log(JSON.stringify(getStatus(), null, 2));
-  } else if (input === 'help') {
-    logger.info(`Comandos:`);
-    logger.info(`  connect:botId:numberId:phoneNumber - Conectar número`);
-    logger.info(`  disconnect:numberId - Desconectar número`);
-    logger.info(`  status - Ver status das sessões`);
-  }
-});
+
+    // GET /qr/:numberId
+    if (req.method === 'GET' && url.pathname.startsWith('/qr/')) {
+      const numberId = url.pathname.split('/')[2];
+      res.writeHead(200);
+      res.end(JSON.stringify(getQRCode(parseInt(numberId))));
+      return;
+    }
+
+    // POST /connect
+    if (req.method === 'POST' && url.pathname === '/connect') {
+      let body = '';
+      req.on('data', chunk => body += chunk);
+      req.on('end', async () => {
+        try {
+          const { botId, numberId, phoneNumber } = JSON.parse(body);
+          const result = await initializeSession(botId, numberId, phoneNumber);
+          res.writeHead(200);
+          res.end(JSON.stringify(result));
+        } catch (error) {
+          res.writeHead(400);
+          res.end(JSON.stringify({ success: false, error: error.message }));
+        }
+      });
+      return;
+    }
+
+    // POST /disconnect
+    if (req.method === 'POST' && url.pathname === '/disconnect') {
+      let body = '';
+      req.on('data', chunk => body += chunk);
+      req.on('end', async () => {
+        try {
+          const { numberId } = JSON.parse(body);
+          const result = await disconnectSession(numberId);
+          res.writeHead(200);
+          res.end(JSON.stringify(result));
+        } catch (error) {
+          res.writeHead(400);
+          res.end(JSON.stringify({ success: false, error: error.message }));
+        }
+      });
+      return;
+    }
+
+    // 404
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: 'Rota não encontrada' }));
+  });
+
+  server.listen(PORT, () => {
+    logger.info(`🚀 Serviço WhatsApp rodando na porta ${PORT}`);
+    logger.info(`📊 Status: http://localhost:${PORT}/status`);
+    logger.info(`🔗 Painel: ${MANUS_PANEL_URL}`);
+    logger.info(`📁 Sessões: ${SESSIONS_DIR}`);
+    logger.info(`\n✅ Aguardando conexões...`);
+  });
+
+  return server;
+}
+
+// Iniciar servidor
+startHTTPServer();
 
 // Graceful shutdown
 process.on('SIGINT', async () => {
@@ -278,4 +366,4 @@ process.on('SIGINT', async () => {
   process.exit(0);
 });
 
-export { initializeSession, disconnectSession, getStatus };
+export { initializeSession, disconnectSession, getStatus, getQRCode };
