@@ -2,6 +2,7 @@ const express = require('express');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
+const { Client, LocalAuth } = require('whatsapp-web.js');
 require('dotenv').config();
 
 const app = express();
@@ -9,7 +10,7 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3001;
 const MANUS_PANEL_URL = process.env.MANUS_PANEL_URL || 'http://localhost:3000';
-const SESSIONS_DIR = process.env.SESSIONS_DIR || './sessions';
+const SESSIONS_DIR = process.env.SESSIONS_DIR || '/tmp/sessions';
 const LOG_LEVEL = process.env.LOG_LEVEL || 'info';
 
 // Criar diretório de sessões se não existir
@@ -17,22 +18,16 @@ if (!fs.existsSync(SESSIONS_DIR)) {
   fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 }
 
-// Store para gerenciar QR Codes e sessões
-const sessions = new Map();
+// Store para gerenciar clientes WhatsApp
+const clients = new Map();
 const qrCodes = new Map();
+const sessionInfo = new Map();
 
 // Logger simples
 const log = (level, message) => {
   if (LOG_LEVEL === 'debug' || level !== 'debug') {
     console.log(`[${new Date().toISOString()}] [${level.toUpperCase()}] ${message}`);
   }
-};
-
-// Gerar QR Code simulado (em produção seria do whatsapp-web.js)
-const generateQRCode = (sessionId) => {
-  // QR Code SVG simples para teste
-  const qrSvg = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect fill='white' width='100' height='100'/%3E%3Crect fill='black' x='10' y='10' width='30' height='30'/%3E%3Crect fill='black' x='60' y='10' width='30' height='30'/%3E%3Crect fill='black' x='10' y='60' width='30' height='30'/%3E%3Crect fill='black' x='40' y='40' width='20' height='20'/%3E%3C/svg%3E`;
-  return qrSvg;
 };
 
 // Health check
@@ -42,17 +37,17 @@ app.get('/health', (req, res) => {
 
 // Listar sessões
 app.get('/sessions', (req, res) => {
-  const sessionList = Array.from(sessions.entries()).map(([id, session]) => ({
+  const sessionList = Array.from(sessionInfo.entries()).map(([id, info]) => ({
     id,
-    phoneNumber: session.phoneNumber,
-    isConnected: session.isConnected,
-    createdAt: session.createdAt,
+    phoneNumber: info.phoneNumber,
+    isConnected: info.isConnected,
+    createdAt: info.createdAt,
   }));
   res.json(sessionList);
 });
 
 // Criar nova sessão e gerar QR Code
-app.post('/sessions/create', (req, res) => {
+app.post('/sessions/create', async (req, res) => {
   try {
     const { phoneNumber, numberId } = req.body;
 
@@ -61,55 +56,130 @@ app.post('/sessions/create', (req, res) => {
     }
 
     const sessionId = `session_${numberId}_${Date.now()}`;
-    const qrCode = generateQRCode(sessionId);
+    const sessionDir = path.join(SESSIONS_DIR, sessionId);
 
-    sessions.set(sessionId, {
+    log('info', `Criando sessão: ${sessionId} para ${phoneNumber}`);
+
+    // Criar cliente WhatsApp
+    const client = new Client({
+      authStrategy: new LocalAuth({
+        clientId: sessionId,
+        dataPath: sessionDir,
+      }),
+      puppeteer: {
+        headless: true,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+        ],
+      },
+    });
+
+    // Evento: QR Code gerado
+    client.on('qr', (qr) => {
+      log('info', `QR Code gerado para ${sessionId}`);
+      qrCodes.set(sessionId, qr);
+      
+      // Notificar o painel que um novo QR Code foi gerado
+      axios.post(
+        `${MANUS_PANEL_URL}/api/trpc/whatsappWebhook.qrCodeGenerated`,
+        {
+          sessionId,
+          phoneNumber,
+          numberId,
+          qrCode: qr,
+        }
+      ).catch(err => log('warn', `Erro ao notificar painel sobre QR Code: ${err.message}`));
+    });
+
+    // Evento: Cliente pronto
+    client.on('ready', () => {
+      log('info', `Cliente pronto: ${sessionId} (${phoneNumber})`);
+      const info = sessionInfo.get(sessionId);
+      if (info) {
+        info.isConnected = true;
+        info.connectedAt = new Date();
+      }
+    });
+
+    // Evento: Mensagem recebida
+    client.on('message', async (message) => {
+      try {
+        if (message.fromMe) return;
+
+        const contact = await message.getContact();
+        const contactName = contact.name || message.from;
+        const contactNumber = message.from;
+        const messageContent = message.body;
+
+        log('info', `Mensagem de ${contactName} (${contactNumber}): ${messageContent}`);
+
+        // Enviar para o painel
+        try {
+          const response = await axios.post(
+            `${MANUS_PANEL_URL}/api/trpc/whatsappWebhook.receiveMessage`,
+            {
+              sessionId,
+              botId: numberId,
+              numberId,
+              contactNumber,
+              contactName,
+              message: messageContent,
+              timestamp: new Date().toISOString(),
+            },
+            { timeout: 30000 }
+          );
+
+          const botResponse = response.data?.response || 'Processado';
+          log('info', `Resposta do bot: ${botResponse}`);
+
+          // Enviar resposta no WhatsApp
+          await message.reply(botResponse);
+          log('info', `Resposta enviada para ${contactName}`);
+        } catch (error) {
+          log('error', `Erro ao processar no painel: ${error.message}`);
+          await message.reply('Desculpe, ocorreu um erro ao processar sua mensagem. Tente novamente mais tarde.');
+        }
+      } catch (error) {
+        log('error', `Erro ao processar mensagem: ${error.message}`);
+      }
+    });
+
+    // Evento: Desconexão
+    client.on('disconnected', () => {
+      log('warn', `Cliente desconectado: ${sessionId}`);
+      const info = sessionInfo.get(sessionId);
+      if (info) {
+        info.isConnected = false;
+      }
+    });
+
+    // Evento: Erro
+    client.on('error', (error) => {
+      log('error', `Erro no cliente ${sessionId}: ${error.message}`);
+    });
+
+    // Armazenar cliente e informações
+    clients.set(sessionId, client);
+    sessionInfo.set(sessionId, {
       phoneNumber,
       numberId,
       isConnected: false,
       createdAt: new Date(),
-      qrCode,
+      sessionDir,
     });
 
-    qrCodes.set(sessionId, qrCode);
-
-    log('info', `Sessão criada: ${sessionId} para ${phoneNumber}`);
+    // Inicializar cliente
+    await client.initialize();
 
     res.json({
       success: true,
       sessionId,
-      qrCode,
-      message: 'Escaneie o QR Code com seu WhatsApp',
+      message: 'Sessão criada. Aguardando QR Code...',
     });
   } catch (error) {
     log('error', `Erro ao criar sessão: ${error.message}`);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Conectar sessão (simular escaneamento do QR Code)
-app.post('/sessions/:sessionId/connect', (req, res) => {
-  try {
-    const { sessionId } = req.params;
-    const session = sessions.get(sessionId);
-
-    if (!session) {
-      return res.status(404).json({ error: 'Sessão não encontrada' });
-    }
-
-    session.isConnected = true;
-    session.connectedAt = new Date();
-
-    log('info', `Sessão conectada: ${sessionId} (${session.phoneNumber})`);
-
-    res.json({
-      success: true,
-      message: 'Conectado com sucesso',
-      sessionId,
-      phoneNumber: session.phoneNumber,
-    });
-  } catch (error) {
-    log('error', `Erro ao conectar sessão: ${error.message}`);
     res.status(500).json({ error: error.message });
   }
 });
@@ -121,77 +191,31 @@ app.get('/sessions/:sessionId/qrcode', (req, res) => {
     const qrCode = qrCodes.get(sessionId);
 
     if (!qrCode) {
-      return res.status(404).json({ error: 'QR Code não encontrado' });
+      return res.status(404).json({ error: 'QR Code não encontrado. Aguarde alguns segundos.' });
     }
 
-    res.json({ qrCode });
+    res.json({ qrCode, sessionId });
   } catch (error) {
     log('error', `Erro ao obter QR Code: ${error.message}`);
     res.status(500).json({ error: error.message });
   }
 });
 
-// Receber mensagem e enviar para o painel
-app.post('/messages/receive', async (req, res) => {
-  try {
-    const { sessionId, from, to, message, timestamp } = req.body;
-
-    if (!sessionId || !from || !message) {
-      return res.status(400).json({ error: 'Campos obrigatórios: sessionId, from, message' });
-    }
-
-    const session = sessions.get(sessionId);
-    if (!session) {
-      return res.status(404).json({ error: 'Sessão não encontrada' });
-    }
-
-    log('info', `Mensagem recebida em ${sessionId}: ${from} -> ${message}`);
-
-    // Enviar para o painel via webhook
-    try {
-      const response = await axios.post(
-        `${MANUS_PANEL_URL}/api/trpc/whatsappWebhook.receiveMessage`,
-        {
-          botId: session.numberId,
-          numberId: session.numberId,
-          contactNumber: from,
-          contactName: from,
-          message,
-          timestamp: timestamp || new Date().toISOString(),
-        },
-        { timeout: 10000 }
-      );
-
-      log('info', `Resposta do painel: ${response.data?.response || 'sem resposta'}`);
-
-      res.json({
-        success: true,
-        response: response.data?.response || 'Processado',
-      });
-    } catch (webhookError) {
-      log('error', `Erro ao chamar webhook do painel: ${webhookError.message}`);
-      res.status(500).json({
-        error: 'Erro ao processar mensagem no painel',
-        details: webhookError.message,
-      });
-    }
-  } catch (error) {
-    log('error', `Erro ao receber mensagem: ${error.message}`);
-    res.status(500).json({ error: error.message });
-  }
-});
-
 // Desconectar sessão
-app.post('/sessions/:sessionId/disconnect', (req, res) => {
+app.post('/sessions/:sessionId/disconnect', async (req, res) => {
   try {
     const { sessionId } = req.params;
-    const session = sessions.get(sessionId);
+    const client = clients.get(sessionId);
 
-    if (!session) {
+    if (!client) {
       return res.status(404).json({ error: 'Sessão não encontrada' });
     }
 
-    session.isConnected = false;
+    await client.destroy();
+    clients.delete(sessionId);
+    qrCodes.delete(sessionId);
+    sessionInfo.delete(sessionId);
+
     log('info', `Sessão desconectada: ${sessionId}`);
 
     res.json({ success: true, message: 'Desconectado' });
